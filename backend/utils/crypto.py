@@ -11,9 +11,11 @@ Add to .env:
     CREDENTIAL_ENCRYPTION_KEY=your_generated_key_here
 """
 
-import os
-import base64
+from __future__ import annotations
+
 from functools import lru_cache
+import os
+import warnings
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -22,8 +24,10 @@ from cryptography.fernet import Fernet, InvalidToken
 def _get_cipher() -> Fernet:
     key = os.getenv("CREDENTIAL_ENCRYPTION_KEY")
     if not key:
-        # In dev/test, generate an ephemeral key and warn
-        import warnings
+        if os.getenv("ENVIRONMENT", "development").lower() == "production":
+            raise RuntimeError(
+                "CREDENTIAL_ENCRYPTION_KEY must be set when ENVIRONMENT=production"
+            )
         warnings.warn(
             "CREDENTIAL_ENCRYPTION_KEY not set. Using ephemeral key — "
             "encrypted passwords will not survive restarts. Set this in .env for production.",
@@ -31,6 +35,11 @@ def _get_cipher() -> Fernet:
         )
         key = Fernet.generate_key().decode()
     return Fernet(key.encode() if isinstance(key, str) else key)
+
+
+def reset_cipher_cache() -> None:
+    """Clear cached Fernet instance (useful in tests or key rotation)."""
+    _get_cipher.cache_clear()
 
 
 def encrypt_password(plaintext: str) -> str:
@@ -48,4 +57,4 @@ def decrypt_password(ciphertext: str) -> str:
 
 def is_encrypted(value: str) -> bool:
     """Heuristic check: Fernet tokens always start with 'gAAAAA'."""
-    return value.startswith("gAAAAA")
+    return bool(value) and value.startswith("gAAAAA")

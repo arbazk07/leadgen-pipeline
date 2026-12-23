@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+from backend.utils.url_guard import UnsafeURLError, validate_scrape_url
+
 from playwright.async_api import (
     async_playwright,
     Browser,
@@ -120,8 +122,6 @@ class PlaywrightScraper:
             args=[
                 "--no-sandbox",
                 "--disable-blink-features=AutomationControlled",
-                "--disable-web-security",
-                "--disable-features=IsolateOrigins,site-per-process",
             ],
         )
         logger.info("Playwright browser launched")
@@ -158,8 +158,11 @@ class PlaywrightScraper:
         """
         Main scrape entrypoint. Returns a fully populated ScrapeResult.
         """
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
+        try:
+            url = validate_scrape_url(url)
+        except UnsafeURLError as e:
+            logger.warning(f"Blocked unsafe scrape URL {url!r}: {e}")
+            return ScrapeResult(url=url, success=False, error=f"Blocked unsafe URL: {e}")
 
         result = ScrapeResult(url=url, success=False)
 

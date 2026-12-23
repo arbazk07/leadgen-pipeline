@@ -1,9 +1,18 @@
 const BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API_TOKEN = import.meta.env.VITE_API_AUTH_TOKEN || "";
+
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (API_TOKEN) {
+    headers["Authorization"] = `Bearer ${API_TOKEN}`;
+  }
+  return headers;
+}
 
 async function request(path, options = {}) {
   const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...options.headers },
     ...options,
+    headers: authHeaders({ "Content-Type": "application/json", ...options.headers }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -14,8 +23,11 @@ async function request(path, options = {}) {
 
 export const api = {
   // Leads
-  getLeads: (status) =>
-    request(`/api/leads${status ? `?status=${status}` : ""}?limit=100`),
+  getLeads: (status) => {
+    const params = new URLSearchParams({ limit: "100" });
+    if (status) params.set("status", status);
+    return request(`/api/leads?${params.toString()}`);
+  },
   getLead: (id) => request(`/api/leads/${id}`),
   updateLead: (id, data) =>
     request(`/api/leads/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
@@ -33,10 +45,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ urls, run_pipeline: runPipeline }),
     }),
-  importCsv: (formData) =>
-    fetch(`${BASE}/api/pipeline/import-csv`, { method: "POST", body: formData }).then((r) =>
-      r.json()
-    ),
+  importCsv: async (formData) => {
+    const res = await fetch(`${BASE}/api/pipeline/import-csv`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: formData,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || "CSV import failed");
+    }
+    return res.json();
+  },
   runPipeline: (leadId) =>
     request(`/api/pipeline/run/${leadId}`, { method: "POST" }),
 
@@ -46,6 +66,14 @@ export const api = {
     request("/api/credentials", { method: "POST", body: JSON.stringify(data) }),
   toggleCredential: (id) =>
     request(`/api/credentials/${id}/toggle`, { method: "PATCH" }),
+
+  // Suppression list
+  getSuppressions: () => request("/api/suppression"),
+  addSuppression: (email_or_domain, reason = "manual") =>
+    request("/api/suppression", {
+      method: "POST",
+      body: JSON.stringify({ email_or_domain, reason }),
+    }),
 
   // Stats
   getStats: () => request("/api/stats"),

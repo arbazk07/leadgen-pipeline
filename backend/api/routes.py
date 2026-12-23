@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hmac
 import io
 import logging
+import os
 from datetime import datetime, date
 from typing import Optional
 
-from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, UploadFile, File, status
+from fastapi import FastAPI, Depends, Header, HTTPException, BackgroundTasks, UploadFile, File, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +32,8 @@ from backend.agents.auditor import create_audit_agent
 from backend.db.models import Lead, LeadStatus, EmailCredential, AuditEvent
 from backend.db.session import db_session, init_db
 from backend.services.smtp_rotator import SMTPRotator
+from backend.utils.crypto import encrypt_password
+from backend.utils.url_guard import UnsafeURLError, validate_scrape_url
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +72,29 @@ def get_rotator() -> SMTPRotator:
     if not _rotator:
         _rotator = SMTPRotator()
     return _rotator
+
+
+def require_api_key(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Enforce Bearer / X-API-Key authentication whenever API_AUTH_TOKEN is configured."""
+    expected = os.getenv("API_AUTH_TOKEN", "").strip()
+    if not expected:
+        if os.getenv("ENVIRONMENT", "development").lower() == "production":
+            raise HTTPException(status_code=503, detail="API_AUTH_TOKEN is not configured")
+        return
+    provided = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    elif x_api_key:
+        provided = x_api_key.strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 @app.on_event("startup")
@@ -149,7 +176,7 @@ class DashboardStats(BaseModel):
 # LEADS ROUTES
 # ─────────────────────────────────────────────
 
-@app.get("/api/leads", response_model=list[LeadOut])
+@app.get("/api/leads", response_model=list[LeadOut], dependencies=[Depends(require_api_key)])
 async def list_leads(
     status: Optional[str] = None,
     limit: int = 50,
@@ -168,7 +195,7 @@ async def list_leads(
     return result.scalars().all()
 
 
-@app.get("/api/leads/{lead_id}", response_model=LeadOut)
+@app.get("/api/leads/{lead_id}", response_model=LeadOut, dependencies=[Depends(require_api_key)])
 async def get_lead(lead_id: int, session: AsyncSession = Depends(db_session)):
     lead = await session.get(Lead, lead_id)
     if not lead:
@@ -176,7 +203,7 @@ async def get_lead(lead_id: int, session: AsyncSession = Depends(db_session)):
     return lead
 
 
-@app.patch("/api/leads/{lead_id}", response_model=LeadOut)
+@app.patch("/api/leads/{lead_id}", response_model=LeadOut, dependencies=[Depends(require_api_key)])
 async def update_lead(
     lead_id: int,
     body: LeadUpdate,
@@ -193,7 +220,7 @@ async def update_lead(
     return lead
 
 
-@app.delete("/api/leads/{lead_id}")
+@app.delete("/api/leads/{lead_id}", dependencies=[Depends(require_api_key)])
 async def blacklist_lead(
     lead_id: int,
     session: AsyncSession = Depends(db_session),
@@ -211,7 +238,7 @@ async def blacklist_lead(
 # HITL ACTION ROUTES
 # ─────────────────────────────────────────────
 
-@app.post("/api/leads/{lead_id}/approve")
+@app.post("/api/leads/{lead_id}/approve", dependencies=[Depends(require_api_key)])
 async def approve_lead(
     lead_id: int,
     body: ApproveRequest,
@@ -260,7 +287,7 @@ async def _send_approved_email(lead_id: int, to_address: str, subject: str, body
         logger.info(f"Email sent for lead {lead_id}: message_id={result.message_id}")
 
 
-@app.post("/api/leads/{lead_id}/regenerate")
+@app.post("/api/leads/{lead_id}/regenerate", dependencies=[Depends(require_api_key)])
 async def regenerate_pitch(
     lead_id: int,
     background_tasks: BackgroundTasks,
@@ -323,14 +350,21 @@ async def _regenerate_background(lead_id: int):
 # PIPELINE CONTROL ROUTES
 # ─────────────────────────────────────────────
 
-@app.post("/api/pipeline/import")
+@app.post("/api/pipeline/import", dependencies=[Depends(require_api_key)])
 async def import_urls(
     body: URLImportRequest,
     background_tasks: BackgroundTasks,
 ):
     """Import URLs and optionally kick off the pipeline immediately."""
+    validated: list[str] = []
+    for raw in body.urls:
+        try:
+            validated.append(validate_scrape_url(raw, resolve_dns=False))
+        except UnsafeURLError as e:
+            raise HTTPException(400, f"Unsafe URL rejected: {e}")
+
     pipeline = get_pipeline()
-    lead_ids = await pipeline.import_urls(body.urls)
+    lead_ids = await pipeline.import_urls(validated)
 
     if body.run_pipeline:
         background_tasks.add_task(pipeline.process_batch, lead_ids, 2)
@@ -339,7 +373,7 @@ async def import_urls(
     return {"ok": True, "imported": len(lead_ids), "pipeline": "not_started", "lead_ids": lead_ids}
 
 
-@app.post("/api/pipeline/import-csv")
+@app.post("/api/pipeline/import-csv", dependencies=[Depends(require_api_key)])
 async def import_csv(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -368,7 +402,7 @@ async def import_csv(
     return {"ok": True, "imported": len(lead_ids), "lead_ids": lead_ids}
 
 
-@app.post("/api/pipeline/run/{lead_id}")
+@app.post("/api/pipeline/run/{lead_id}", dependencies=[Depends(require_api_key)])
 async def run_pipeline_for_lead(
     lead_id: int,
     background_tasks: BackgroundTasks,
@@ -382,7 +416,7 @@ async def run_pipeline_for_lead(
 # EMAIL CREDENTIALS ROUTES
 # ─────────────────────────────────────────────
 
-@app.get("/api/credentials")
+@app.get("/api/credentials", dependencies=[Depends(require_api_key)])
 async def list_credentials(session: AsyncSession = Depends(db_session)):
     result = await session.execute(select(EmailCredential).order_by(EmailCredential.id))
     creds = result.scalars().all()
@@ -402,18 +436,20 @@ async def list_credentials(session: AsyncSession = Depends(db_session)):
     ]
 
 
-@app.post("/api/credentials", status_code=201)
+@app.post("/api/credentials", status_code=201, dependencies=[Depends(require_api_key)])
 async def add_credential(
     body: CredentialCreate,
     session: AsyncSession = Depends(db_session),
 ):
-    cred = EmailCredential(**body.model_dump())
+    data = body.model_dump()
+    data["smtp_password"] = encrypt_password(data["smtp_password"])
+    cred = EmailCredential(**data)
     session.add(cred)
     await session.flush()
     return {"ok": True, "id": cred.id}
 
 
-@app.patch("/api/credentials/{cred_id}/toggle")
+@app.patch("/api/credentials/{cred_id}/toggle", dependencies=[Depends(require_api_key)])
 async def toggle_credential(
     cred_id: int,
     session: AsyncSession = Depends(db_session),
@@ -430,7 +466,7 @@ async def toggle_credential(
 # ANALYTICS ROUTES
 # ─────────────────────────────────────────────
 
-@app.get("/api/stats", response_model=DashboardStats)
+@app.get("/api/stats", response_model=DashboardStats, dependencies=[Depends(require_api_key)])
 async def get_stats(session: AsyncSession = Depends(db_session)):
     total = (await session.execute(func.count(Lead.id))).scalar_one()
 
@@ -475,7 +511,7 @@ async def get_stats(session: AsyncSession = Depends(db_session)):
     )
 
 
-@app.get("/api/leads/{lead_id}/events")
+@app.get("/api/leads/{lead_id}/events", dependencies=[Depends(require_api_key)])
 async def get_lead_events(
     lead_id: int,
     session: AsyncSession = Depends(db_session),

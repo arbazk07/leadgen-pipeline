@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 
 from backend.db.models import EmailCredential, Lead, LeadStatus
 from backend.db.session import get_sync_session
+from backend.utils.crypto import decrypt_password, is_encrypted
 
 logger = logging.getLogger(__name__)
 
@@ -167,11 +168,16 @@ class SMTPRotator:
         if body_html:
             msg.attach(MIMEText(body_html, "html", "utf-8"))
 
+        smtp_password = (
+            decrypt_password(cred.smtp_password)
+            if is_encrypted(cred.smtp_password)
+            else cred.smtp_password
+        )
         context = ssl.create_default_context()
 
         if cred.smtp_port == 465:
             with smtplib.SMTP_SSL(cred.smtp_host, cred.smtp_port, context=context) as server:
-                server.login(cred.smtp_username, cred.smtp_password)
+                server.login(cred.smtp_username, smtp_password)
                 server.send_message(msg)
         else:
             with smtplib.SMTP(cred.smtp_host, cred.smtp_port) as server:
@@ -179,7 +185,7 @@ class SMTPRotator:
                 if cred.use_tls:
                     server.starttls(context=context)
                     server.ehlo()
-                server.login(cred.smtp_username, cred.smtp_password)
+                server.login(cred.smtp_username, smtp_password)
                 server.send_message(msg)
 
         return msg["Message-ID"]
@@ -313,8 +319,13 @@ class SMTPRotator:
         """Synchronous IMAP reply check."""
         replied = []
         try:
+            imap_password = (
+                decrypt_password(cred.smtp_password)
+                if is_encrypted(cred.smtp_password)
+                else cred.smtp_password
+            )
             mail = imaplib.IMAP4_SSL(cred.imap_host, cred.imap_port)
-            mail.login(cred.smtp_username, cred.smtp_password)
+            mail.login(cred.smtp_username, imap_password)
             mail.select("INBOX")
 
             # Search for unseen emails from the last 7 days
