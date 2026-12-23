@@ -9,8 +9,11 @@ Allows only http/https schemes and blocks loopback, RFC1918 private, link-local
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from urllib.parse import urlparse
+
+_SCHEME_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
 class UnsafeURLError(ValueError):
@@ -35,6 +38,9 @@ def validate_scrape_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     if not url:
         raise UnsafeURLError("URL must not be empty")
     if "://" not in url:
+        if _SCHEME_PREFIX_RE.match(url):
+            scheme = url.split(":", 1)[0]
+            raise UnsafeURLError(f"Disallowed URL scheme: {scheme!r}")
         url = "https://" + url
 
     parsed = urlparse(url)
@@ -46,20 +52,32 @@ def validate_scrape_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     hostname = (parsed.hostname or "").strip().lower()
     if not hostname:
         raise UnsafeURLError("URL must contain a valid hostname")
-    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".local") or hostname.endswith(".internal"):
+    if (
+        hostname in {"localhost", "localhost.localdomain"}
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
         raise UnsafeURLError(f"Disallowed internal hostname: {hostname!r}")
 
-    # Direct IP literal check
+    # Direct IP literal check (parse first so UnsafeURLError is never swallowed)
+    parsed_ip = None
     try:
+        parsed_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        parsed_ip = None
+
+    if parsed_ip is not None:
         if _is_blocked_ip(hostname):
             raise UnsafeURLError(f"Blocked non-public IP address: {hostname}")
         return url
-    except ValueError:
-        pass
 
     if resolve_dns:
         try:
-            infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(
+                hostname,
+                parsed.port or (443 if parsed.scheme == "https" else 80),
+                type=socket.SOCK_STREAM,
+            )
         except socket.gaierror as exc:
             raise UnsafeURLError(f"Could not resolve hostname {hostname!r}") from exc
         for info in infos:

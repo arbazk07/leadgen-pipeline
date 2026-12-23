@@ -369,18 +369,19 @@ Switch to Groq (Llama 3.3 70B) and the cost drops to ~$0.0005/lead.
 ## Planned Improvements
 
 ### P0 — Security & Confirmed Runtime Fixes
-- [ ] Wire existing Fernet crypto module (`backend/utils/crypto.py`) in `backend/api/routes.py` and `backend/services/smtp_rotator.py` so SMTP passwords are encrypted at rest, and add `CREDENTIAL_ENCRYPTION_KEY` to `.env.example` / `docker-compose.yml`
-- [ ] Add Bearer/JWT API authentication middleware to protect all FastAPI endpoints
-- [ ] Mitigate SSRF in `backend/agents/scraper.py` (restrict to `http`/`https`, block private/loopback/link-local IPs after DNS resolution, remove `--disable-web-security`)
-- [ ] Fix double-`?` query string bug in `frontend/src/api/client.js` using `URLSearchParams`
-- [ ] Fix analytics enum lookup (`s.value` instead of `str(s)`) in `backend/api/routes.py` so `reply_rate` reports accurately
-- [ ] Fix Docker & PostgreSQL startup: add `psycopg2-binary` (or lazy/async-only engine in `backend/db/session.py`), deduplicate `httpx` in `requirements.txt`, fix `infra/Dockerfile.frontend` build context/paths, and commit `frontend/package-lock.json`
+- [x] Wire existing Fernet crypto module (`backend/utils/crypto.py`) in `backend/api/routes.py` and `backend/services/smtp_rotator.py` so SMTP/IMAP passwords are encrypted at rest, and add `CREDENTIAL_ENCRYPTION_KEY` to `.env.example` / `docker-compose.yml`
+- [x] Add Bearer / `X-API-Key` API authentication middleware (`API_AUTH_TOKEN`) to protect all `/api/*` FastAPI endpoints
+- [x] Mitigate SSRF in `backend/agents/scraper.py` & import routes (`backend/utils/url_guard.py`: restrict to `http`/`https`, block private/loopback/link-local IPs after DNS resolution, remove `--disable-web-security`)
+- [x] Fix double-`?` query string bug in `frontend/src/api/client.js` using `URLSearchParams`
+- [x] Fix analytics enum lookup (`s.value` instead of `str(s)`) in `backend/api/routes.py` so `reply_rate` reports accurately
+- [x] Fix Docker & PostgreSQL startup: add `psycopg2-binary`, make sync engine lazy in `backend/db/session.py`, deduplicate `httpx` in `requirements.txt`, fix `infra/Dockerfile.frontend` build context/paths, and commit `frontend/package-lock.json`
 
 ### P1 — Architecture, Migrations & Tests
-- [ ] Initialize real `alembic/` migrations directory matching `alembic.ini`
-- [ ] Replace FastAPI `BackgroundTasks` with ARQ/Celery + Redis and wire `FollowUpScheduler` + IMAP reply polling as scheduled jobs
-- [ ] Add `pytest` unit/integration tests for routes, encryption, SSRF filtering, and mocked scraper/LLM/SMTP services
+- [x] Initialize real `alembic/` migrations directory matching `alembic.ini` (`0001_initial_schema.py`)
+- [x] Add standalone cron/scheduler runner (`scripts/run_followup.py`) plus API endpoints (`/api/pipeline/check-replies`, `/api/pipeline/followups`)
+- [ ] *(Optional scale-up)* Replace FastAPI `BackgroundTasks` with ARQ/Celery + Redis for multi-worker deployments
+- [x] Add `pytest` unit/integration tests (`tests/test_leadgen.py`) for auth, Fernet encryption, SSRF guard, routes, analytics, and suppression compliance
 
 ### P2 — Compliance & CI
-- [ ] Add suppression/opt-out list checks and unsubscribe footer support before every SMTP send
-- [ ] Add GitHub Actions CI (`pytest`, `vite build`, Docker build check) and structured JSON logging
+- [x] Add suppression/opt-out table (`SuppressionEntry`), `/api/suppression` CRUD API, pre-send suppression checks, and automatic opt-out footer in `SMTPRotator`
+- [x] Add GitHub Actions CI (`.github/workflows/ci.yml`: backend `pytest` + frontend `vite build`) and structured JSON logging (`backend/utils/logging_config.py`)
