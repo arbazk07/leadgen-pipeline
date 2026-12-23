@@ -195,3 +195,17 @@ class TargetList(Base):
     processed   = Column(Integer, default=0)
     created_at  = Column(DateTime, default=datetime.utcnow)
     metadata_   = Column("metadata", JSON, nullable=True)
+
+
+# ─────────────────────────────────────────────
+# SUPPRESSION LIST TABLE  (opt-out / compliance)
+# ─────────────────────────────────────────────
+
+class SuppressionEntry(Base):
+    """Stores opted-out email addresses or @domain patterns blocked before any send."""
+    __tablename__ = "suppression_list"
+
+    id              = Column(Integer, primary_key=True, autoincrement=True)
+    email_or_domain = Column(String(255), nullable=False, unique=True, index=True)
+    reason          = Column(String(128), default="opt_out", nullable=False)
+    created_at      = Column(DateTime, default=datetime.utcnow, nullable=False)

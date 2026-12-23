@@ -29,10 +29,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.agents.pipeline import PipelineOrchestrator
 from backend.agents.auditor import create_audit_agent
-from backend.db.models import Lead, LeadStatus, EmailCredential, AuditEvent
+from backend.db.models import Lead, LeadStatus, EmailCredential, AuditEvent, SuppressionEntry
 from backend.db.session import db_session, init_db
 from backend.services.smtp_rotator import SMTPRotator
 from backend.utils.crypto import encrypt_password
+from backend.utils.logging_config import configure_logging
 from backend.utils.url_guard import UnsafeURLError, validate_scrape_url
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,7 @@ def require_api_key(
 
 @app.on_event("startup")
 async def startup():
+    configure_logging()
     await init_db()
     logger.info("Database initialized")
 
@@ -160,6 +162,11 @@ class CredentialCreate(BaseModel):
     imap_port: int = 993
     daily_limit: int = 25
     is_warmed_up: bool = False
+
+
+class SuppressionCreate(BaseModel):
+    email_or_domain: str
+    reason: str = "opt_out"
 
 
 class DashboardStats(BaseModel):
@@ -412,6 +419,74 @@ async def run_pipeline_for_lead(
     """Manually trigger the full pipeline for a specific lead."""
     background_tasks.add_task(get_pipeline().process_lead, lead_id)
     return {"ok": True, "lead_id": lead_id, "pipeline": "started"}
+
+
+@app.post("/api/pipeline/check-replies", dependencies=[Depends(require_api_key)])
+async def trigger_reply_check():
+    """Poll active IMAP inboxes for replies to sent outreach emails."""
+    replied_ids = await get_rotator().check_replies()
+    return {"ok": True, "replied_lead_ids": replied_ids, "count": len(replied_ids)}
+
+
+@app.post("/api/pipeline/followups", dependencies=[Depends(require_api_key)])
+async def trigger_followups(background_tasks: BackgroundTasks):
+    """Trigger the follow-up scheduler in the background."""
+    from backend.services.followup_scheduler import FollowUpScheduler
+
+    scheduler = FollowUpScheduler()
+    background_tasks.add_task(scheduler.run)
+    return {"ok": True, "followups": "started"}
+
+
+# ─────────────────────────────────────────────
+# SUPPRESSION / OPT-OUT ROUTES
+# ─────────────────────────────────────────────
+
+@app.get("/api/suppression", dependencies=[Depends(require_api_key)])
+async def list_suppressions(session: AsyncSession = Depends(db_session)):
+    result = await session.execute(select(SuppressionEntry).order_by(SuppressionEntry.id.desc()))
+    entries = result.scalars().all()
+    return [
+        {
+            "id": e.id,
+            "email_or_domain": e.email_or_domain,
+            "reason": e.reason,
+            "created_at": e.created_at,
+        }
+        for e in entries
+    ]
+
+
+@app.post("/api/suppression", status_code=201, dependencies=[Depends(require_api_key)])
+async def add_suppression(
+    body: SuppressionCreate,
+    session: AsyncSession = Depends(db_session),
+):
+    normalized = body.email_or_domain.strip().lower()
+    if not normalized:
+        raise HTTPException(400, "email_or_domain must not be empty")
+    existing = await session.execute(
+        select(SuppressionEntry).where(SuppressionEntry.email_or_domain == normalized)
+    )
+    if existing.scalar_one_or_none():
+        return {"ok": True, "email_or_domain": normalized, "status": "already_suppressed"}
+    entry = SuppressionEntry(email_or_domain=normalized, reason=body.reason)
+    session.add(entry)
+    await session.flush()
+    return {"ok": True, "id": entry.id, "email_or_domain": normalized}
+
+
+@app.delete("/api/suppression/{entry_id}", dependencies=[Depends(require_api_key)])
+async def delete_suppression(
+    entry_id: int,
+    session: AsyncSession = Depends(db_session),
+):
+    entry = await session.get(SuppressionEntry, entry_id)
+    if not entry:
+        raise HTTPException(404, "Suppression entry not found")
+    await session.delete(entry)
+    await session.flush()
+    return {"ok": True, "id": entry_id}
 
 
 # ─────────────────────────────────────────────

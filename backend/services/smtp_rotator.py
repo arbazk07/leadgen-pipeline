@@ -20,6 +20,7 @@ import asyncio
 import email as email_lib
 import imaplib
 import logging
+import os
 import random
 import smtplib
 import ssl
@@ -31,11 +32,12 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate, make_msgid
 from typing import Optional
+from urllib.parse import urlencode
 
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session
 
-from backend.db.models import EmailCredential, Lead, LeadStatus
+from backend.db.models import EmailCredential, Lead, LeadStatus, SuppressionEntry
 from backend.db.session import get_sync_session
 from backend.utils.crypto import decrypt_password, is_encrypted
 
@@ -137,6 +139,34 @@ class SMTPRotator:
 
             self._last_send_time = time.monotonic()
 
+    # ── Compliance / Suppression Guard ─────────
+
+    @staticmethod
+    def is_suppressed(session: Session, to_address: str) -> bool:
+        normalized = to_address.strip().lower()
+        domain = normalized.split("@", 1)[1] if "@" in normalized else ""
+        candidates = [normalized]
+        if domain:
+            candidates.extend([domain, f"@{domain}"])
+        entry = session.execute(
+            select(SuppressionEntry).where(SuppressionEntry.email_or_domain.in_(candidates))
+        ).scalar_one_or_none()
+        return entry is not None
+
+    @staticmethod
+    def append_compliance_footer(body_text: str, to_address: str) -> str:
+        lower = body_text.lower()
+        if "unsubscribe" in lower or "opt out" in lower or "opt-out" in lower:
+            return body_text
+        base = os.getenv("UNSUBSCRIBE_BASE_URL", "").strip()
+        if base:
+            sep = "&" if "?" in base else "?"
+            link = f"{base}{sep}{urlencode({'email': to_address})}"
+            footer = f"\n\n--\nTo unsubscribe from future outreach: {link}"
+        else:
+            footer = "\n\n--\nReply STOP to opt out of future emails."
+        return body_text.rstrip() + footer
+
     # ── Core Send Logic ────────────────────────
 
     def _send_via_smtp(
@@ -161,8 +191,9 @@ class SMTPRotator:
         if reply_to:
             msg["Reply-To"] = reply_to
 
-        # Plain text (always included)
-        msg.attach(MIMEText(body_text, "plain", "utf-8"))
+        # Plain text (always included, with opt-out compliance footer)
+        final_body_text = self.append_compliance_footer(body_text, to_address)
+        msg.attach(MIMEText(final_body_text, "plain", "utf-8"))
 
         # HTML version (optional)
         if body_html:
@@ -236,15 +267,22 @@ class SMTPRotator:
         t0 = time.monotonic()
 
         with get_sync_session() as session:
+            lead = session.get(Lead, lead_id)
+            if not lead:
+                return SendResult(success=False, error=f"Lead {lead_id} not found")
+
+            if self.is_suppressed(session, to_address):
+                lead.status = LeadStatus.BLACKLISTED
+                lead.error_log = "Blocked by suppression list"
+                session.flush()
+                logger.info(f"Blocked send to suppressed address {to_address} (lead={lead_id})")
+                return SendResult(success=False, error="Recipient is on suppression list")
+
             cred = self._pick_credential(session)
 
             if not cred:
                 logger.error("No available sending credentials for today")
                 return SendResult(success=False, error="Daily sending capacity exhausted across all inboxes")
-
-            lead = session.get(Lead, lead_id)
-            if not lead:
-                return SendResult(success=False, error=f"Lead {lead_id} not found")
 
             try:
                 message_id = await loop.run_in_executor(
