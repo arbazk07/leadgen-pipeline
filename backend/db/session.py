@@ -3,12 +3,14 @@ Database engine factory and session management.
 Supports PostgreSQL (production) and SQLite (dev/test) via DATABASE_URL env var.
 """
 
-import os
-from contextlib import asynccontextmanager, contextmanager
-from typing import AsyncGenerator, Generator
+from __future__ import annotations
 
-from sqlalchemy import create_engine, event
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from contextlib import asynccontextmanager, contextmanager
+import os
+from typing import AsyncGenerator, Generator, Optional
+
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool, QueuePool
 
@@ -20,16 +22,15 @@ from backend.db.models import Base
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./leadgen.db")
 
-# Convert standard URL to async variant
 if DATABASE_URL.startswith("postgresql://"):
     ASYNC_DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
-    SYNC_DATABASE_URL  = DATABASE_URL
+    SYNC_DATABASE_URL = DATABASE_URL
 elif DATABASE_URL.startswith("sqlite:///"):
     ASYNC_DATABASE_URL = DATABASE_URL.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
-    SYNC_DATABASE_URL  = DATABASE_URL
+    SYNC_DATABASE_URL = DATABASE_URL
 else:
     ASYNC_DATABASE_URL = DATABASE_URL
-    SYNC_DATABASE_URL  = DATABASE_URL
+    SYNC_DATABASE_URL = DATABASE_URL
 
 
 # ─────────────────────────────────────────────
@@ -64,28 +65,40 @@ async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
             raise
 
 
-# FastAPI dependency
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
     async with get_async_session() as session:
         yield session
 
 
 # ─────────────────────────────────────────────
-# SYNC ENGINE  (used by Alembic migrations + scripts)
+# SYNC ENGINE  (lazy — used by Alembic + SMTP worker)
 # ─────────────────────────────────────────────
 
-_sync_engine = create_engine(
-    SYNC_DATABASE_URL,
-    echo=os.getenv("SQL_ECHO", "false").lower() == "true",
-    connect_args={"check_same_thread": False} if "sqlite" in SYNC_DATABASE_URL else {},
-)
+_sync_engine: Optional[Engine] = None
+_SyncSessionLocal: Optional[sessionmaker] = None
 
-SyncSessionLocal = sessionmaker(bind=_sync_engine, autocommit=False, autoflush=False)
+
+def get_sync_engine() -> Engine:
+    global _sync_engine
+    if _sync_engine is None:
+        _sync_engine = create_engine(
+            SYNC_DATABASE_URL,
+            echo=os.getenv("SQL_ECHO", "false").lower() == "true",
+            connect_args={"check_same_thread": False} if "sqlite" in SYNC_DATABASE_URL else {},
+        )
+    return _sync_engine
+
+
+def get_sync_session_factory() -> sessionmaker:
+    global _SyncSessionLocal
+    if _SyncSessionLocal is None:
+        _SyncSessionLocal = sessionmaker(bind=get_sync_engine(), autocommit=False, autoflush=False)
+    return _SyncSessionLocal
 
 
 @contextmanager
 def get_sync_session() -> Generator[Session, None, None]:
-    session = SyncSessionLocal()
+    session = get_sync_session_factory()()
     try:
         yield session
         session.commit()
@@ -107,4 +120,4 @@ async def init_db() -> None:
 
 
 def init_db_sync() -> None:
-    Base.metadata.create_all(bind=_sync_engine)
+    Base.metadata.create_all(bind=get_sync_engine())

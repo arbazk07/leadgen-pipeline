@@ -125,8 +125,7 @@ class LeadOut(BaseModel):
     updated_at: datetime
     reviewed_at: Optional[datetime]
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class LeadUpdate(BaseModel):
@@ -388,7 +387,10 @@ async def import_csv(
     for row in reader:
         url = row.get(url_column) or row.get("URL") or row.get("website")
         if url:
-            urls.append(url.strip())
+            try:
+                urls.append(validate_scrape_url(url.strip(), resolve_dns=False))
+            except UnsafeURLError as e:
+                raise HTTPException(400, f"Unsafe URL in CSV: {e}")
 
     if not urls:
         raise HTTPException(400, f"No URLs found in column '{url_column}'")
@@ -473,7 +475,10 @@ async def get_stats(session: AsyncSession = Depends(db_session)):
     status_rows = await session.execute(
         select(Lead.status, func.count(Lead.id)).group_by(Lead.status)
     )
-    by_status = {str(s): c for s, c in status_rows.all()}
+    by_status = {
+        (s.value if isinstance(s, LeadStatus) else str(s)): c
+        for s, c in status_rows.all()
+    }
 
     # Today's send count
     today = date.today()
