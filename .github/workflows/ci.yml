@@ -16,7 +16,7 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
       - run: pip install fastapi python-multipart sqlalchemy aiosqlite alembic pydantic pydantic-settings cryptography httpx python-dotenv pytest pytest-asyncio playwright openai tenacity
-      - run: pytest -q
+      - run: python -m pytest -q
 
   frontend:
     runs-on: ubuntu-latest
